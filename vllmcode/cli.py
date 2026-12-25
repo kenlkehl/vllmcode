@@ -20,6 +20,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 PORTS = (8000, 8001, 8002, 8020, 8030)
 FLAGS = ("reasoning_parser", "tool_call_parser", "enable_auto_tool_choice")
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+# Mistral 5 Flash/Nano class models accept only these reasoning efforts; the
+# server rejects every other value, including Vibe's "off" (sent as "none").
+# Verified against mistralai/NemoChonk-Flash-422B-A24B-Preview.
+MISTRAL5_EFFORTS = ("low", "high", "max")
+MISTRAL5_TAGS = ("nemochonk", "mistral-5", "mistral5")
 FLAG_HELP = ("Start vLLM with --reasoning-parser <model-specific-parser> "
              "--tool-call-parser <model-specific-parser> --enable-auto-tool-choice.")
 PROBE_FUNCTION = {
@@ -214,6 +219,12 @@ def selected_effort(harness, effort=None):
     return effort or ("medium" if harness in ("claude", "pi") else None)
 
 
+def mistral5_efforts(model):
+    """The reasoning efforts a Mistral 5 class model accepts, else None."""
+    name = model.lower()
+    return list(MISTRAL5_EFFORTS) if any(tag in name for tag in MISTRAL5_TAGS) else None
+
+
 def probe(client, server, harness, timeout=60, effort=None):
     effort = selected_effort(harness, effort)
     body = {"model": server.model, "messages": [{"role": "user", "content": PROBE_PROMPT}],
@@ -224,8 +235,9 @@ def probe(client, server, harness, timeout=60, effort=None):
     try:
         reply = client.request(server.base + "/chat/completions", body, timeout)
         message = reply["choices"][0]["message"]
-        reasoning = message.get("reasoning") or message.get("reasoning_content") or message.get("reasoning_text")
-        if not isinstance(reasoning, str) or not reasoning.strip():
+        field = next((k for k in ("reasoning", "reasoning_content", "reasoning_text")
+                      if isinstance(message.get(k), str) and message[k].strip()), None)
+        if field is None:
             raise Error("No separated reasoning in probe response. " + FLAG_HELP)
         calls = message.get("tool_calls") or []
         if not any(valid_call(c.get("function", {}).get("name"), c.get("function", {}).get("arguments")) for c in calls):
@@ -259,6 +271,7 @@ def probe(client, server, harness, timeout=60, effort=None):
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise Error(f"Malformed {harness} compatibility response; server protocol is incompatible.") from exc
     print(f"Verified: {harness} API tool calling.", file=sys.stderr, flush=True)
+    return field
 
 
 def output_budget(context, requested=None):
@@ -303,19 +316,21 @@ def check_codex_auto_review_version():
         raise Error("--auto-review requires Codex CLI 0.153.4 or newer (the first version tested by vllmcode).")
 
 
-def launch_config(harness, server, key, extra, inherited=None, max_output_tokens=None, effort=None, auto_review=False):
+def launch_config(harness, server, key, extra, inherited=None, max_output_tokens=None, effort=None, auto_review=False,
+                  reasoning_field=None):
     if auto_review:
         validate_auto_review(harness, extra)
     if effort is not None:
         # Avoid probing one effort and then launching with an explicit conflicting override.
-        native_flag = {"claude": "--effort", "opencode": "--variant", "pi": "--thinking"}.get(harness)
+        native_flag = {"claude": "--effort", "opencode": "--variant", "pi": "--thinking",
+                       "vibe": "--thinking"}.get(harness)
         if (native_flag and any(x == native_flag or x.startswith(native_flag + "=") for x in extra)) or (
                 harness == "codex" and any("model_reasoning_effort" in x or "model_supports_reasoning_summaries" in x
                                           for x in extra if "=" in x)):
             raise Error("Use the launcher --effort without a conflicting native reasoning override after --.")
     effort = selected_effort(harness, effort)
-    if max_output_tokens is not None and harness not in ("opencode", "pi"):
-        raise Error("--max-output-tokens currently applies only to opencode and pi.")
+    if max_output_tokens is not None and harness not in ("opencode", "pi", "vibe"):
+        raise Error("--max-output-tokens currently applies only to opencode, pi, and vibe.")
     env = dict(os.environ if inherited is None else inherited)
     env["VLLMCODE_API_KEY"] = key or "vllmcode-no-key"
     model = server.model
@@ -375,6 +390,33 @@ def launch_config(harness, server, key, extra, inherited=None, max_output_tokens
             "apiKey": "$VLLMCODE_API_KEY", "models": [entry]}, ensure_ascii=False)
         cmd = ["pi", "--extension", str(Path(__file__).with_name("pi-provider.mjs").resolve()),
                "--provider", "vllmcode", "--model", model, "--thinking", effort]
+    elif harness == "vibe":
+        # Per-launch routing through VIBE_* environment overrides: no user
+        # configuration file is edited. Verified against Vibe 3.2.7.
+        entry = {"name": model, "provider": "vllmcode", "alias": "vllmcode"}
+        if server.context:
+            entry["max_context_length"] = server.context
+        levels = mistral5_efforts(model)
+        if levels:
+            # A curated set without "off" makes Vibe default to high (the
+            # Mistral 5 default) and fit off-requests to low, instead of
+            # sending a value the server rejects.
+            entry["thinking_levels"] = levels
+        env["VIBE_PROVIDERS"] = json.dumps([{
+            "name": "vllmcode", "api_base": server.base,
+            "api_key_env_var": "VLLMCODE_API_KEY",
+            "reasoning_field_name": reasoning_field or "reasoning_content"}], ensure_ascii=False)
+        env["VIBE_MODELS"] = json.dumps([entry], ensure_ascii=False)
+        env["VIBE_ACTIVE_MODEL"] = "vllmcode"
+        # Keep background helpers (session titles, smart-approve classifier,
+        # prompt suggestions) on this server instead of a cloud Mistral model.
+        for feature in ("TITLE", "SMART_APPROVE", "PROMPT_SUGGESTION"):
+            env[f"VIBE_UTILITY_MODELS__{feature}"] = "active"
+        if max_output_tokens is not None:
+            env["VIBE_AGENT_MAX_OUTPUT_TOKENS"] = str(output_budget(server.context, max_output_tokens))
+        cmd = ["vibe", "--model", "vllmcode"]
+        if effort:
+            cmd += ["--thinking", effort]
     else:
         try:
             config = json.loads(env.get("OPENCODE_CONFIG_CONTENT") or "{}")
@@ -437,16 +479,19 @@ def main(argv=None):
                                  "  vllmcode run claude host -- -p 'Explain this repository'\n"
                                  "  vllmcode run opencode host -- run 'Explain this repository'\n"
                                  "  vllmcode run pi host -- -p 'Explain this repository'\n"
+                                 "  vllmcode run vibe host -- -p 'Explain this repository'\n"
                                  "Launcher status goes to stderr; agent stdout and stdin pass through.")
-    run.add_argument("harness", choices=("codex", "claude", "opencode", "pi"))
+    run.add_argument("harness", choices=("codex", "claude", "opencode", "pi", "vibe"))
     run.add_argument("server", help="hostname, host:port, or http(s)://host[:port][/prefix][/v1]")
     run.add_argument("--model", help="Choose an advertised model when the server lists multiple models")
     run.add_argument("--auto-review", action="store_true",
                      help="Codex only: use the local model for native approval review with workspace-write sandbox (experimental; requires Codex >=0.153.4)")
     run.add_argument("--effort", choices=EFFORTS,
-                     help="Reasoning effort sent to both probes and the harness (default: medium for Claude and Pi; otherwise unchanged). Model support varies.")
+                     help="Reasoning effort sent to both probes and the harness (default: medium for Claude and Pi; "
+                          "otherwise the harness or server default). Model support varies.")
     run.add_argument("--max-output-tokens", type=positive_integer,
-                     help="OpenCode/Pi generation budget, including reasoning (default: 32768, at most 1/4 of known context)")
+                     help="OpenCode/Pi/Vibe generation budget, including reasoning (OpenCode/Pi default: 32768, at most "
+                          "1/4 of known context; Vibe default: uncapped)")
     run.add_argument("--api-key-env", default="VLLM_API_KEY", help="Environment variable holding the vLLM key")
     run.add_argument("--timeout", type=positive, default=3, help="Seconds per discovery request (default: 3)")
     run.add_argument("--probe-timeout", type=positive, default=60, help="Seconds per inference probe (default: 60)")
@@ -463,8 +508,8 @@ def main(argv=None):
             validate_auto_review(args.harness, extra)
             check_codex_auto_review_version()
         effort = selected_effort(args.harness, args.effort)
-        if args.max_output_tokens is not None and args.harness not in ("opencode", "pi"):
-            raise Error("--max-output-tokens currently applies only to opencode and pi.")
+        if args.max_output_tokens is not None and args.harness not in ("opencode", "pi", "vibe"):
+            raise Error("--max-output-tokens currently applies only to opencode, pi, and vibe.")
         key = os.environ.get(args.api_key_env, "")
         if args.api_key_env != "VLLM_API_KEY" and not key:
             raise Error(f"Environment variable {args.api_key_env} is empty or unset.")
@@ -473,7 +518,19 @@ def main(argv=None):
         client = Client(key, args.timeout)
         server = discover(client, args.server, args.model)
         print(f"Server: {display(server.base)}\nModel: {display(server.model)}", file=sys.stderr, flush=True)
-        cmd, env = launch_config(args.harness, server, key, extra, max_output_tokens=args.max_output_tokens, effort=args.effort, auto_review=args.auto_review)
+        reasoning_field = None
+        if args.harness == "vibe":
+            levels = mistral5_efforts(server.model)
+            if levels and args.effort and args.effort not in levels:
+                raise Error(f"Mistral 5 models accept reasoning effort {'/'.join(levels)}; "
+                            f"got '{args.effort}'. Omit --effort for the server default or pick a supported level.")
+            # Probe before building the launch config: the detected reasoning
+            # field name configures Vibe's provider.
+            validate_flags(client, server, args.strict_flags)
+            print("Running small inference probes (no tools are executed) ...", file=sys.stderr, flush=True)
+            reasoning_field = probe(client, server, "vibe", args.probe_timeout, effort=args.effort)
+        cmd, env = launch_config(args.harness, server, key, extra, max_output_tokens=args.max_output_tokens,
+                                 effort=args.effort, auto_review=args.auto_review, reasoning_field=reasoning_field)
         if args.auto_review:
             print(f"Auto-review: {display(server.model)} at {display(server.base)} (experimental); workspace-write sandbox.\n"
                   "Codex controls review decisions and failure handling; reviewer quality depends on this model.", file=sys.stderr, flush=True)
@@ -489,9 +546,17 @@ def main(argv=None):
             print(f"Context: {entry['contextWindow']} tokens; output budget: {entry['maxTokens']}.", file=sys.stderr, flush=True)
             if not server.context:
                 print("Server did not advertise context length; Pi uses a 32768-token fallback.", file=sys.stderr)
-        validate_flags(client, server, args.strict_flags)
-        print("Running small inference probes (no tools are executed) ...", file=sys.stderr, flush=True)
-        probe(client, server, args.harness, args.probe_timeout, effort=args.effort)
+        if args.harness == "vibe":
+            entry = json.loads(env["VIBE_MODELS"])[0]
+            print(f"Context: {entry.get('max_context_length') or 'unknown (Vibe default)'} tokens; "
+                  f"output cap: {env.get('VIBE_AGENT_MAX_OUTPUT_TOKENS') or 'uncapped (Vibe default)'}.",
+                  file=sys.stderr, flush=True)
+            if entry.get("thinking_levels"):
+                print("Thinking levels: " + ", ".join(entry["thinking_levels"]) + ".", file=sys.stderr, flush=True)
+        if args.harness != "vibe":
+            validate_flags(client, server, args.strict_flags)
+            print("Running small inference probes (no tools are executed) ...", file=sys.stderr, flush=True)
+            probe(client, server, args.harness, args.probe_timeout, effort=args.effort)
         if args.dry_run:
             print("Command: " + display(shlex.join(cmd)))
             # Only print keys we configure; never dump inherited environment.
@@ -507,6 +572,10 @@ def main(argv=None):
                 print("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=" + env["OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"])
             elif args.harness == "pi":
                 print("Pi provider: " + display(env["VLLMCODE_PI_CONFIG"]))
+            elif args.harness == "vibe":
+                print("Vibe provider: " + display(env["VIBE_PROVIDERS"]))
+                print("Vibe model: " + display(env["VIBE_MODELS"]))
+                print("Vibe active model: " + display(env["VIBE_ACTIVE_MODEL"]))
             print("API key: " + (f"from {args.api_key_env} (redacted)" if key else "not required / placeholder for agent"))
             return 0
         print(f"Starting {args.harness} ...", file=sys.stderr, flush=True)

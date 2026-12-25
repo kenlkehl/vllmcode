@@ -165,7 +165,7 @@ class IntegrationTests(unittest.TestCase):
         with FakeServer() as f:
             s = discover(Client(), f.base)
             validate_flags(Client(), s, strict=True)
-            for harness in ("codex", "claude", "opencode", "pi"):
+            for harness in ("codex", "claude", "opencode", "pi", "vibe"):
                 probe(Client(), s, harness)
             f.flags["enable_auto_tool_choice"] = False
             with self.assertRaisesRegex(Error, "disabled"):
@@ -217,6 +217,34 @@ class IntegrationTests(unittest.TestCase):
                 self.assertEqual(main(["run", "pi", f.base]), 1)
             execute.assert_not_called()
 
+    def test_vibe_dry_run_and_default_probe(self):
+        with FakeServer() as f, patch.dict(os.environ, {"VLLM_API_KEY": "vibe-secret"}), patch("os.execvpe") as execute:
+            f.key = "vibe-secret"
+            stream = io.StringIO()
+            with contextlib.redirect_stdout(stream):
+                self.assertEqual(main(["run", "vibe", f.base, "--dry-run"]), 0)
+            out = stream.getvalue()
+            self.assertIn("Vibe provider:", out)
+            self.assertIn("Vibe model:", out)
+            self.assertNotIn("vibe-secret", out)
+            # Without --effort the probe leaves reasoning_effort to the server.
+            body = next(body for path, body, _ in f.requests if path == "/v1/chat/completions")
+            self.assertNotIn("reasoning_effort", body)
+            execute.assert_not_called()
+
+    def test_vibe_mistral5_rejects_unsupported_effort(self):
+        server = Server("http://host/v1", "mistralai/NemoChonk-Nano-95B-A7B-Preview", 1048576)
+        with patch("shutil.which", return_value="vibe"), \
+             patch("vllmcode.cli.discover", return_value=server), \
+             patch("vllmcode.cli.validate_flags"), patch("vllmcode.cli.probe") as probe_mock, \
+             patch("os.execvpe") as execute:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(main(["run", "vibe", "host", "--effort", "medium"]), 1)
+            self.assertIn("low/high/max", err.getvalue())
+            probe_mock.assert_not_called()
+            execute.assert_not_called()
+
     def test_redirects_are_not_followed(self):
         with FakeServer() as f:
             with self.assertRaises(RequestError) as exc:
@@ -226,7 +254,7 @@ class IntegrationTests(unittest.TestCase):
 
     def test_effort_cli_reaches_probes_and_launch(self):
         with FakeServer() as f, patch.dict(os.environ, {"VLLM_API_KEY": "", "OPENCODE_CONFIG_CONTENT": "{}"}):
-            for harness in ("codex", "claude", "opencode", "pi"):
+            for harness in ("codex", "claude", "opencode", "pi", "vibe"):
                 with self.subTest(harness=harness), patch("shutil.which", return_value="agent"), patch("os.execvpe") as execute:
                     f.requests.clear()
                     self.assertEqual(main(["run", harness, f.base, "--effort", "xhigh"]), 0)
@@ -240,6 +268,12 @@ class IntegrationTests(unittest.TestCase):
                         self.assertEqual(execute.call_args.args[1][-2:], ["--effort", "xhigh"])
                     elif harness == "pi":
                         self.assertEqual(execute.call_args.args[1][-2:], ["--thinking", "xhigh"])
+                    elif harness == "vibe":
+                        self.assertEqual(execute.call_args.args[1][-2:], ["--thinking", "xhigh"])
+                        providers = json.loads(execute.call_args.args[2]["VIBE_PROVIDERS"])
+                        self.assertEqual(providers[0]["api_base"], f.base + "/v1")
+                        self.assertEqual(providers[0]["reasoning_field_name"], "reasoning")
+                        self.assertEqual(execute.call_args.args[2]["VIBE_ACTIVE_MODEL"], "vllmcode")
                     else:
                         cfg = json.loads(execute.call_args.args[2]["OPENCODE_CONFIG_CONTENT"])
                         self.assertEqual(cfg["provider"]["vllmcode"]["models"]["org/model"]["options"]["reasoningEffort"], "xhigh")
@@ -293,7 +327,8 @@ class IntegrationTests(unittest.TestCase):
         cases = (("codex", ["exec", "--json", prompt]),
                  ("claude", ["-p", prompt, "--output-format", "json"]),
                  ("opencode", ["run", prompt, "--format", "json"]),
-                 ("pi", ["-p", prompt, "--mode", "json"]))
+                 ("pi", ["-p", prompt, "--mode", "json"]),
+                 ("vibe", ["-p", prompt, "--output", "json"]))
         with FakeServer() as f, tempfile.TemporaryDirectory() as tmp:
             for name, extra in cases:
                 with self.subTest(harness=name):
@@ -336,6 +371,39 @@ class ConfigurationTests(unittest.TestCase):
         _, fallback = launch_config("pi", Server("http://host/v1", "model"), "", [], {})
         model = json.loads(fallback["VLLMCODE_PI_CONFIG"])["models"][0]
         self.assertEqual((model["contextWindow"], model["maxTokens"]), (32768, 8192))
+
+    def test_vibe_provider_config_and_mistral5_levels(self):
+        original = {"VIBE_ACTIVE_MODEL": "stale", "VIBE_PROVIDERS": "stale"}
+        cmd, env = launch_config("vibe", Server("https://host/proxy/v1", "mistralai/NemoChonk-Flash-422B-A24B-Preview", 500000),
+                                 "secret", ["-p", "hello"], original, effort="low", max_output_tokens=4096,
+                                 reasoning_field="reasoning")
+        providers = json.loads(env["VIBE_PROVIDERS"])
+        self.assertEqual(providers, [{"name": "vllmcode", "api_base": "https://host/proxy/v1",
+                                      "api_key_env_var": "VLLMCODE_API_KEY", "reasoning_field_name": "reasoning"}])
+        entry = json.loads(env["VIBE_MODELS"])[0]
+        self.assertEqual(entry["name"], "mistralai/NemoChonk-Flash-422B-A24B-Preview")
+        self.assertEqual((entry["provider"], entry["alias"]), ("vllmcode", "vllmcode"))
+        self.assertEqual(entry["max_context_length"], 500000)
+        self.assertEqual(entry["thinking_levels"], ["low", "high", "max"])
+        self.assertNotIn("thinking", entry)
+        self.assertEqual(env["VIBE_ACTIVE_MODEL"], "vllmcode")
+        self.assertEqual(env["VIBE_AGENT_MAX_OUTPUT_TOKENS"], "4096")
+        for feature in ("TITLE", "SMART_APPROVE", "PROMPT_SUGGESTION"):
+            self.assertEqual(env[f"VIBE_UTILITY_MODELS__{feature}"], "active")
+        self.assertEqual(cmd, ["vibe", "--model", "vllmcode", "--thinking", "low", "-p", "hello"])
+        self.assertNotIn("secret", json.dumps(providers) + json.dumps(entry) + " ".join(cmd))
+        self.assertEqual(env["VLLMCODE_API_KEY"], "secret")
+        self.assertEqual(original["VIBE_ACTIVE_MODEL"], "stale")
+        # A non-Mistral-5 model gets no curated levels and no pinned thinking.
+        cmd, env = launch_config("vibe", Server("http://host/v1", "org/model", 32768), "", [], {})
+        entry = json.loads(env["VIBE_MODELS"])[0]
+        self.assertNotIn("thinking_levels", entry)
+        self.assertNotIn("thinking", entry)
+        self.assertNotIn("VIBE_AGENT_MAX_OUTPUT_TOKENS", env)
+        self.assertEqual(cmd, ["vibe", "--model", "vllmcode"])
+        # Without a detected field, Vibe's own default is kept.
+        _, env = launch_config("vibe", Server("http://host/v1", "org/model"), "", [], {})
+        self.assertEqual(json.loads(env["VIBE_PROVIDERS"])[0]["reasoning_field_name"], "reasoning_content")
 
     def test_codex_auto_review_routing(self):
         server = Server("https://host/v1", "org/model", 262144)
@@ -392,6 +460,7 @@ class ConfigurationTests(unittest.TestCase):
         for harness, effort, extra in (("pi", "low", ["--thinking=high"]), ("codex", "max", []), ("claude", "minimal", []),
                                       ("opencode", "invalid", []), ("claude", "low", ["--effort=high"]),
                                       ("opencode", "low", ["run", "--variant", "high"]),
+                                      ("vibe", "low", ["--thinking=high"]), ("vibe", "invalid", []),
                                       ("codex", "low", ["-c", 'model_reasoning_effort="high"'])):
             with self.subTest(harness=harness, effort=effort), self.assertRaises(Error):
                 launch_config(harness, server, "", extra, {}, effort=effort)
@@ -415,6 +484,10 @@ class ConfigurationTests(unittest.TestCase):
                 launch_config("opencode", Server("http://host/v1", "model", 32768), "", [], {}, max_output_tokens=budget)
         with self.assertRaisesRegex(Error, "only to opencode"):
             launch_config("codex", Server("http://host/v1", "model"), "", [], {}, max_output_tokens=32768)
+        with self.assertRaises(Error):
+            launch_config("vibe", Server("http://host/v1", "model", 32768), "", [], {}, max_output_tokens=32768)
+        _, env = launch_config("vibe", Server("http://host/v1", "model", 32768), "", [], {}, max_output_tokens=8192)
+        self.assertEqual(env["VIBE_AGENT_MAX_OUTPUT_TOKENS"], "8192")
 
     def test_codex_uses_responses_and_no_global_credentials(self):
         cmd, env = launch_config("codex", Server("https://host:443/proxy/v1", 'org/model"name', 4096), "secret", [], {})
